@@ -1,0 +1,8 @@
+#pragma once
+
+namespace pmdata {
+
+inline constexpr const char* kCollectorName = "pmdata";
+inline constexpr const char* kCollectorVersion = "@PROJECT_VERSION@";
+
+}  // namespace pmdata
