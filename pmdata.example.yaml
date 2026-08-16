@@ -1,0 +1,45 @@
+# pmdata configuration.
+#
+# Every value here can also be given on the command line, and the command line
+# always wins. Durations accept 15s, 30m, 1h30m, 500ms.
+
+collector:
+  output_directory: ./data
+
+  # How early the next market in a rolling family is discovered, subscribed and
+  # book-initialised. The outgoing market keeps collecting throughout, so the
+  # two overlap deliberately.
+  prewarm: 15s
+
+  # Periodic reconstructed book snapshots, written to snapshots.pmdf.
+  snapshot_interval: 30s
+
+  # How long to keep collecting past a market's advertised end time. The venue
+  # does not stop exactly on the theoretical boundary.
+  linger_after_end: 30s
+
+  # Store every upstream frame byte-for-byte in raw/raw.rawlog.
+  store_raw: true
+
+  # Bounded per-market ingest queue. On overflow the reader back-pressures
+  # rather than dropping events.
+  queue_capacity: 65536
+
+  io_threads: 2
+  worker_threads: 2
+
+# Rolling market families to follow. Symbols resolve to Polymarket recurring
+# series: <ASSET><N><M|H|D> -> <asset>-up-or-down-<cadence>.
+markets:
+  - BTC5M
+  - ETH5M
+  - SOL15M
+
+storage:
+  canonical: pmdf
+  index: sqlite
+
+# Extra or overriding symbol -> series mappings, for families the built-in
+# grammar does not cover.
+market_families:
+  XRP5M: xrp-up-or-down-5m
