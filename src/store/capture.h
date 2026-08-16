@@ -94,6 +94,10 @@ class Capture {
   // Flushes, finalises every file, writes checksums and final metadata.
   bool finalize(CaptureStatus status, const feed::NormalizerStats* normalizer_stats);
 
+  // Sequence the next write() will assign. Lets the raw archive record be
+  // linked to the PMDF messages decoded from the same frame.
+  std::uint64_t next_sequence() const { return capture_sequence_ + 1; }
+
   const std::filesystem::path& directory() const { return dir_; }
   const CaptureStats& stats() const { return stats_; }
   const market::MarketInfo& market() const { return market_; }
