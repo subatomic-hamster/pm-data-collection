@@ -14,6 +14,7 @@ target_link_libraries(pmdata_core PUBLIC
   OpenSSL::SSL
   OpenSSL::Crypto
   ZLIB::ZLIB
+  CURL::libcurl
   Threads::Threads
   pmdata_sqlite)
 

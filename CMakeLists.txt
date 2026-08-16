@@ -24,6 +24,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(CURL REQUIRED)
 find_package(Boost 1.80 REQUIRED COMPONENTS json program_options)
 
 include(FetchContent)
