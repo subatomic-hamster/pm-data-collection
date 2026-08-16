@@ -50,6 +50,7 @@ else()
   target_compile_definitions(pmdata_sqlite PUBLIC
     SQLITE_THREADSAFE=1 SQLITE_DQS=0 SQLITE_OMIT_DEPRECATED SQLITE_ENABLE_COLUMN_METADATA)
   target_link_libraries(pmdata_sqlite PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_options(pmdata_sqlite PRIVATE -w)  # vendored source, not ours to fix
 endif()
 
 configure_file(
