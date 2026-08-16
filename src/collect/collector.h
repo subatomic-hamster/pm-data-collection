@@ -32,8 +32,9 @@ struct CollectorConfig {
   bool status_display = true;
   bool json_status = false;
   std::size_t queue_capacity = 65536;
+  // Collection refuses to start below this, and shuts down gracefully if it
+  // drops below during a long run.
   std::uint64_t min_free_bytes = 512ull * 1024 * 1024;
-  std::uint64_t max_disk_usage_bytes = 0;  // 0 = unlimited
 
   int io_threads = 2;
   int worker_threads = 2;

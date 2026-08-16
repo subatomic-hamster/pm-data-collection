@@ -269,6 +269,15 @@ struct Collector::Impl {
       if (now_mono - last_discovery_mono >= config_.discovery_interval_ns) {
         last_discovery_mono = now_mono;
         discover_and_prewarm();
+
+        // A long run can fill the disk. Stop scheduling and finish cleanly
+        // while there is still room to write metadata and checksums.
+        const std::uint64_t free_bytes = disk_free_bytes();
+        if (free_bytes < config_.min_free_bytes && !graceful_shutdown_.load()) {
+          log_error("disk_space_low",
+                    {{"free_bytes", free_bytes}, {"required", config_.min_free_bytes}});
+          graceful_shutdown_.store(true);
+        }
       }
 
       reap_finished();

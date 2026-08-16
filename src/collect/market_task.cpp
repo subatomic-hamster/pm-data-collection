@@ -83,7 +83,6 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   std::mutex queue_mutex_;
   std::condition_variable queue_space_;
   std::deque<feed::RawFrame> queue_;
-  bool draining_ = false;
 
   std::atomic<TaskState> state_{TaskState::kInitialising};
   std::atomic<bool> stopping_{false};
@@ -98,6 +97,16 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   std::atomic<std::int64_t> last_receive_ns_{kNoTimestamp};
   std::atomic<std::uint32_t> current_connection_{0};
   std::int64_t started_mono_ns_ = 0;
+
+  // capture_.stats() is only safe to touch on strand_, but the status display
+  // reads from the scheduler thread. Publish a copy instead of racing.
+  mutable std::mutex stats_mutex_;
+  store::CaptureStats published_stats_;
+
+  void publish_stats() {
+    std::lock_guard lock(stats_mutex_);
+    published_stats_ = capture_.stats();
+  }
 
   // ---------------------------------------------------------------- lifecycle
 
@@ -246,6 +255,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
         record_gap(gap.reason, gap.expected, gap.received, gap.detail_json, frame.connection_id);
       }
     }
+    publish_stats();
   }
 
   // ------------------------------------------------------------------- gaps
@@ -500,6 +510,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     const auto status = covered_window ? store::CaptureStatus::kComplete
                                        : store::CaptureStatus::kIncomplete;
     const bool ok = capture_.finalize(status, &normalizer_.stats());
+    publish_stats();
     state_.store(ok ? TaskState::kComplete : TaskState::kFailed);
     finished_.store(true);
   }
@@ -510,7 +521,11 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     s.market_id = market_.market_id;
     s.slug = market_.slug;
     s.state = state_.load();
-    const auto& stats = capture_.stats();
+    store::CaptureStats stats;
+    {
+      std::lock_guard lock(stats_mutex_);
+      stats = published_stats_;
+    }
     s.events = stats.event_count;
     s.trades = stats.trade_count;
     s.book_updates = stats.book_event_count;

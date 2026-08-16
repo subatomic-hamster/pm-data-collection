@@ -13,7 +13,6 @@ struct HealthSummary {
   std::vector<std::string> waiting;  // families with no active market yet
   std::int64_t runtime_ns = 0;
   std::uint64_t disk_free_bytes = 0;
-  std::uint64_t bytes_written = 0;
   bool shutting_down = false;
 };
 

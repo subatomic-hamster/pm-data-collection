@@ -33,12 +33,15 @@ class HttpClient {
   std::optional<boost::json::value> get_json(const std::string& url, const QueryParams& params = {},
                                              int max_attempts = 3);
 
-  const std::string& last_error() const { return last_error_; }
+  // Per-thread: one client is shared by several REST worker threads, and an
+  // error string is only ever meaningful to the caller that saw the failure.
+  const std::string& last_error() const;
 
  private:
+  static std::string& error_slot();
+
   std::string user_agent_;
   std::chrono::seconds timeout_;
-  std::string last_error_;
 };
 
 std::string url_encode(std::string_view s);

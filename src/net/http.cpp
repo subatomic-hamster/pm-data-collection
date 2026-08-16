@@ -50,6 +50,13 @@ HttpClient::HttpClient(std::string user_agent, std::chrono::seconds timeout)
 
 HttpClient::~HttpClient() = default;
 
+std::string& HttpClient::error_slot() {
+  static thread_local std::string error;
+  return error;
+}
+
+const std::string& HttpClient::last_error() const { return error_slot(); }
+
 std::optional<HttpResponse> HttpClient::get(const std::string& url, const QueryParams& params,
                                             int max_attempts) {
   std::string full = url;
@@ -74,7 +81,7 @@ std::optional<HttpResponse> HttpClient::get(const std::string& url, const QueryP
 
     CURL* curl = ::curl_easy_init();
     if (curl == nullptr) {
-      last_error_ = "curl_easy_init failed";
+      error_slot() = "curl_easy_init failed";
       continue;
     }
 
@@ -98,17 +105,17 @@ std::optional<HttpResponse> HttpClient::get(const std::string& url, const QueryP
     response.elapsed_ns = mono_now_ns() - start;
 
     if (rc != CURLE_OK) {
-      last_error_ = ::curl_easy_strerror(rc);
+      error_slot() = ::curl_easy_strerror(rc);
       continue;
     }
     if (response.status == 429 || response.status >= 500) {
-      last_error_ = "http status " + std::to_string(response.status);
+      error_slot() = "http status " + std::to_string(response.status);
       continue;
     }
     return response;
   }
 
-  log_warn("http_request_failed", {{"url", full}, {"error", last_error_}});
+  log_warn("http_request_failed", {{"url", full}, {"error", error_slot()}});
   return std::nullopt;
 }
 
@@ -117,13 +124,13 @@ std::optional<boost::json::value> HttpClient::get_json(const std::string& url,
   const auto response = get(url, params, max_attempts);
   if (!response) return std::nullopt;
   if (response->status != 200) {
-    last_error_ = "http status " + std::to_string(response->status);
+    error_slot() = "http status " + std::to_string(response->status);
     return std::nullopt;
   }
   boost::system::error_code ec;
   auto value = boost::json::parse(response->body, ec);
   if (ec) {
-    last_error_ = "json parse: " + ec.message();
+    error_slot() = "json parse: " + ec.message();
     return std::nullopt;
   }
   return value;

@@ -131,7 +131,27 @@ by a strand.
 Things that must never move onto the ingest path: XLSX generation, database
 queries, analytics, anything that allocates unboundedly.
 
-Rough figures from a live 5-minute crypto market on ordinary hardware: a few
-hundred frames per second, ~500 events/s peak, ~35 ns per wall-clock reading
-via the vDSO, and a queue that never approaches its 65,536-frame bound. Replay
-at `--speed max` runs several hundred thousand messages per second.
+`bench_suite` in the test binary measures the paths that matter and asserts
+they have not collapsed. It prints real numbers:
+
+```bash
+./build/tests/pmdata_tests --run_test=bench_suite --log_level=message
+```
+
+Measured on one developer machine (GCC 16, `RelWithDebInfo`, NVMe):
+
+| Path | Throughput |
+| --- | --- |
+| PMDF serialise + write | ~800k messages/s (221 bytes/message) |
+| PMDF read | ~1.7M messages/s |
+| Order-book level updates | ~7M/s over a 100-level ladder |
+| BBO + midpoint queries | ~27M/s |
+| Frame decode → normalised events | ~168k frames/s (~336k events/s) |
+| Replay with book maintenance | ~640k messages/s |
+| `wall_now_ns()` + `mono_now_ns()` pair | ~69 ns |
+
+For scale: a busy Polymarket 5-minute crypto market delivers a few hundred
+frames a second, so normalisation runs with roughly three orders of magnitude
+of headroom and the ingest queue never approaches its 65,536-frame bound.
+A full 5-minute market capture is about 15–20 MB of PMDF and 20–25 MB of raw
+archive.
