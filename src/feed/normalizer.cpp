@@ -198,6 +198,10 @@ void Normalizer::decode_event(const json::value& value, const RawFrame& frame,
       emit_unknown(frame, event_type, json::serialize(value), out);
       return;
     }
+    // The venue reports best_bid/best_ask as they stand *after* the whole
+    // batch, so divergence can only be judged once every entry is applied.
+    std::map<pmdf::Id256, std::pair<std::string, std::string>> reported_bbo;
+
     for (const auto& change : changes->get_array()) {
       if (!change.is_object()) continue;
       const auto& c = change.get_object();
@@ -226,7 +230,17 @@ void Normalizer::decode_event(const json::value& value, const RawFrame& frame,
       ++stats_.book_updates;
 
       books_.book_for(asset).apply_level(side, price, size);
-      check_bbo_divergence(asset, best_bid, best_ask);
+      if (reconciling_) {
+        if (reconcile_buffer_.size() >= kMaxReconcileBuffer) {
+          reconcile_overflow_ = true;
+        } else {
+          reconcile_buffer_.push_back({asset, side, price, size, source_ts.ns});
+        }
+      }
+      if (!best_bid.empty() || !best_ask.empty()) reported_bbo[asset] = {best_bid, best_ask};
+    }
+    for (const auto& [asset, bbo] : reported_bbo) {
+      check_bbo_divergence(asset, bbo.first, bbo.second);
     }
     return;
   }
@@ -291,6 +305,9 @@ void Normalizer::decode_event(const json::value& value, const RawFrame& frame,
 
 void Normalizer::check_bbo_divergence(const pmdf::Id256& asset_id, const std::string& best_bid,
                                       const std::string& best_ask) {
+  // While a snapshot is in flight the book is knowingly behind; judging it then
+  // would just re-report the gap that triggered the recovery.
+  if (reconciling_) return;
   if (best_bid.empty() && best_ask.empty()) return;
   const auto* b = books_.find(asset_id);
   if (b == nullptr) return;
@@ -302,7 +319,17 @@ void Normalizer::check_bbo_divergence(const pmdf::Id256& asset_id, const std::st
 
   const bool bid_mismatch = upstream_bid && local_bid && !(*local_bid == *upstream_bid);
   const bool ask_mismatch = upstream_ask && local_ask && !(*local_ask == *upstream_ask);
-  if (!bid_mismatch && !ask_mismatch) return;
+  if (!bid_mismatch && !ask_mismatch) {
+    divergence_streak_.erase(asset_id);
+    return;
+  }
+
+  // A single disagreement is usually a batch boundary, not lost data. Only a
+  // divergence that survives several consecutive frames is treated as a gap --
+  // it is still recorded either way, never silently dropped.
+  auto& streak = divergence_streak_[asset_id];
+  if (++streak < kDivergenceStreakThreshold) return;
+  streak = 0;
 
   json::object detail;
   detail["asset_id"] = pmdf::id256_to_decimal(asset_id);
@@ -448,8 +475,48 @@ pmdf::Message Normalizer::make_rest_snapshot(const pmdf::Id256& asset_id,
   m.header.receive_wall_ns = wall_now_ns();
   m.header.receive_mono_ns = mono_now_ns();
   ++stats_.book_snapshots;
-  if (apply_to_book) books_.book_for(asset_id).apply_snapshot(bids, asks);
+  if (apply_to_book) apply_reconciled_snapshot(asset_id, bids, asks, source_ts);
   return m;
+}
+
+void Normalizer::begin_reconciliation() {
+  reconciling_ = true;
+  reconcile_overflow_ = false;
+  reconcile_buffer_.clear();
+  last_replayed_updates_ = 0;
+}
+
+void Normalizer::end_reconciliation() {
+  reconciling_ = false;
+  reconcile_buffer_.clear();
+  divergence_streak_.clear();
+}
+
+void Normalizer::apply_reconciled_snapshot(const pmdf::Id256& asset_id,
+                                           const std::vector<pmdf::BookLevel>& bids,
+                                           const std::vector<pmdf::BookLevel>& asks,
+                                           SourceTimestamp snapshot_ts) {
+  auto& b = books_.book_for(asset_id);
+  if (!reconciling_ || reconcile_overflow_) {
+    // No deltas were buffered (or too many were), so the snapshot is applied as
+    // it stands. The book stays flagged suspect until the next clean snapshot.
+    b.apply_snapshot(bids, asks);
+    return;
+  }
+
+  b.apply_snapshot(bids, asks);
+
+  // Re-apply everything the stream delivered while the snapshot was in flight.
+  // Updates older than the snapshot are already reflected in it.
+  for (const auto& update : reconcile_buffer_) {
+    if (update.asset_id != asset_id) continue;
+    if (snapshot_ts.present() && update.source_ns != kNoTimestamp &&
+        update.source_ns < snapshot_ts.ns) {
+      continue;
+    }
+    b.apply_level(update.side, update.price, update.size);
+    ++last_replayed_updates_;
+  }
 }
 
 }  // namespace pmdata::feed

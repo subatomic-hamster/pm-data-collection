@@ -135,7 +135,24 @@ class Normalizer {
   void set_book_suspect(bool suspect) { book_suspect_ = suspect; }
   bool book_suspect() const { return book_suspect_; }
 
+  // Snapshot-plus-buffered-deltas reconciliation.
+  //
+  // A REST snapshot is fetched out of band, so by the time it arrives the
+  // WebSocket has already moved the book on. Applying it raw would rewind the
+  // book and can even leave it crossed. Instead: buffer every level update
+  // while a snapshot is in flight, apply the snapshot, then replay the buffered
+  // updates that are newer than the snapshot's own timestamp.
+  void begin_reconciliation();
+  void end_reconciliation();
+  bool reconciling() const { return reconciling_; }
+  // Number of buffered updates replayed by the last reconciliation.
+  std::uint64_t last_replayed_updates() const { return last_replayed_updates_; }
+
   std::uint64_t market_sequence() const { return market_sequence_; }
+
+  // Cap on buffered updates during reconciliation. Beyond this the snapshot is
+  // considered unusable rather than silently applied over newer state.
+  static constexpr std::size_t kMaxReconcileBuffer = 200000;
 
   // Divergences found while applying the last frame, for the caller to act on.
   struct PendingGap {
@@ -156,6 +173,27 @@ class Normalizer {
                     std::vector<pmdf::Message>* out);
   void check_bbo_divergence(const pmdf::Id256& asset_id, const std::string& best_bid,
                             const std::string& best_ask);
+  void apply_reconciled_snapshot(const pmdf::Id256& asset_id,
+                                 const std::vector<pmdf::BookLevel>& bids,
+                                 const std::vector<pmdf::BookLevel>& asks,
+                                 SourceTimestamp snapshot_ts);
+
+  struct BufferedUpdate {
+    pmdf::Id256 asset_id;
+    pmdf::Side side = pmdf::Side::kUnknown;
+    std::string price;
+    std::string size;
+    std::int64_t source_ns = kNoTimestamp;
+  };
+  std::vector<BufferedUpdate> reconcile_buffer_;
+  bool reconciling_ = false;
+  bool reconcile_overflow_ = false;
+  std::uint64_t last_replayed_updates_ = 0;
+
+  // Consecutive frames on which the reconstructed BBO disagreed with the
+  // venue's, per asset. See check_bbo_divergence.
+  static constexpr int kDivergenceStreakThreshold = 3;
+  std::map<pmdf::Id256, int> divergence_streak_;
 
   MarketIdentity identity_;
   book::MarketBook books_;

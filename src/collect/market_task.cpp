@@ -89,6 +89,9 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   std::atomic<bool> stopping_{false};
   std::atomic<bool> finished_{false};
   std::atomic<bool> recovery_in_flight_{false};
+  // Set once the capture is finalised; every write path checks it so a late
+  // callback can never write to a closed file.
+  bool closed_ = false;
   std::atomic<std::uint64_t> backpressure_waits_{0};
   std::atomic<std::uint64_t> queue_depth_{0};
   std::atomic<std::int64_t> last_source_ns_{kNoTimestamp};
@@ -204,6 +207,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   }
 
   void drain() {
+    if (closed_) return;
     std::deque<feed::RawFrame> batch;
     {
       std::lock_guard lock(queue_mutex_);
@@ -248,6 +252,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
 
   void record_gap(feed::GapReason reason, const std::string& expected, const std::string& received,
                   const std::string& detail_json, std::uint32_t connection_id) {
+    if (closed_) return;
     auto gap = normalizer_.make_gap(reason, expected, received, detail_json, connection_id);
     capture_.write(gap);
 
@@ -267,12 +272,16 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   }
 
   void request_recovery(const std::string& cause) {
+    if (closed_) return;
     bool expected = false;
     if (!recovery_in_flight_.compare_exchange_strong(expected, true)) return;
 
     auto recovery_started = normalizer_.make_recovery(feed::RecoveryKind::kStarted, cause,
                                                       current_connection_.load());
     capture_.write(recovery_started);
+    // Buffer incoming deltas so the out-of-band snapshot does not rewind the
+    // book when it lands.
+    normalizer_.begin_reconciliation();
     log_info("recovery_started", {{"market_id", market_.market_id}, {"cause", cause}});
 
     auto self = shared_from_this();
@@ -290,6 +299,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
 
   void apply_recovery(const std::string& cause,
                       std::vector<std::pair<std::string, net::RestBookSnapshot>> snapshots) {
+    if (closed_) return;
     const bool ok = !snapshots.empty();
     for (auto& [token, snap] : snapshots) {
       const auto asset = pmdf::id256_from_decimal(token);
@@ -303,6 +313,8 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     detail["cause"] = cause;
     detail["snapshots"] = snapshots.size();
     detail["source"] = "clob REST /book";
+    detail["replayed_updates"] = normalizer_.last_replayed_updates();
+    normalizer_.end_reconciliation();
     auto done = normalizer_.make_recovery(ok ? feed::RecoveryKind::kCompleted
                                              : feed::RecoveryKind::kFailed,
                                           json::serialize(detail), current_connection_.load());
@@ -320,6 +332,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     current_connection_.store(connection_id);
     auto self = shared_from_this();
     asio::post(strand_, [self, connection_id, attempt] {
+      if (self->closed_) return;
       auto m = self->normalizer_.make_connection(feed::ConnectionEventKind::kConnected,
                                                  connection_id, attempt, "connected");
       self->capture_.write(m);
@@ -337,6 +350,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     auto self = shared_from_this();
     const std::string reason_copy = reason;
     asio::post(strand_, [self, connection_id, reason_copy] {
+      if (self->closed_) return;
       auto m = self->normalizer_.make_connection(feed::ConnectionEventKind::kDisconnected,
                                                  connection_id, 0, reason_copy);
       self->capture_.write(m);
@@ -348,6 +362,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     auto self = shared_from_this();
     const std::string detail_copy = detail;
     asio::post(strand_, [self, connection_id, ok, detail_copy] {
+      if (self->closed_) return;
       auto m = self->normalizer_.make_connection(ok ? feed::ConnectionEventKind::kSubscribed
                                                     : feed::ConnectionEventKind::kSubscribeFailed,
                                                  connection_id, 0, detail_copy);
@@ -364,6 +379,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     auto self = shared_from_this();
     const std::string text_copy = text;
     asio::post(strand_, [self, connection_id, text_copy, inbound] {
+      if (self->closed_) return;
       auto m = self->normalizer_.make_heartbeat(connection_id, text_copy, inbound);
       self->capture_.write(m);
     });
@@ -373,6 +389,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
 
   void schedule_initial_snapshots() {
     auto self = shared_from_this();
+    asio::post(strand_, [self] { self->normalizer_.begin_reconciliation(); });
     asio::post(rest_pool_, [self] {
       std::vector<std::pair<std::string, net::RestBookSnapshot>> snapshots;
       for (const auto& token : self->market_.token_ids) {
@@ -380,6 +397,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
         if (snap) snapshots.emplace_back(token, std::move(*snap));
       }
       asio::post(self->strand_, [self, snapshots = std::move(snapshots)]() mutable {
+        if (self->closed_) return;
         for (auto& [token, snap] : snapshots) {
           const auto asset = pmdf::id256_from_decimal(token);
           auto message = self->normalizer_.make_rest_snapshot(asset, snap.bids, snap.asks,
@@ -388,7 +406,10 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
           self->capture_.write(message);
         }
         log_info("initial_snapshot",
-                 {{"market_id", self->market_.market_id}, {"books", snapshots.size()}});
+                 {{"market_id", self->market_.market_id},
+                  {"books", snapshots.size()},
+                  {"replayed_updates", self->normalizer_.last_replayed_updates()}});
+        self->normalizer_.end_reconciliation();
       });
     });
   }
@@ -405,6 +426,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   }
 
   void write_periodic_snapshot() {
+    if (closed_) return;
     const SourceTimestamp ts{};  // reconstructed state has no upstream timestamp
     for (const auto& [asset_id, b] : normalizer_.books().books()) {
       if (b.empty()) continue;
@@ -467,6 +489,7 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
     capture_.write(end_msg);
     write_periodic_snapshot();
 
+    closed_ = true;
     const bool ok = capture_.finalize(store::CaptureStatus::kComplete, &normalizer_.stats());
     state_.store(ok ? TaskState::kComplete : TaskState::kFailed);
     finished_.store(true);

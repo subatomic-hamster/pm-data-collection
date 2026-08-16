@@ -203,21 +203,31 @@ Report verify_capture(const std::filesystem::path& input, const Options& options
     report.last_sequence = m.header.capture_sequence;
 
     // timestamps
+    const bool synthetic = (m.header.flags & pmdf::flags::kSynthetic) != 0;
     if (m.header.receive_wall_ns != kNoTimestamp) {
-      auto& last = last_receive_by_connection[m.header.connection_id];
-      if (last != 0 && m.header.receive_wall_ns < last) {
-        add(&report, Severity::kWarning, "timestamp_monotonicity",
-            "receive timestamp went backwards on connection " +
-                std::to_string(m.header.connection_id));
+      // Synthetic messages are stamped when the collector generates them, so
+      // they legitimately interleave with queued upstream frames. Only the
+      // upstream stream is expected to be monotonic per connection.
+      if (!synthetic) {
+        auto& last = last_receive_by_connection[m.header.connection_id];
+        if (last != 0 && m.header.receive_wall_ns < last) {
+          add(&report, Severity::kWarning, "timestamp_monotonicity",
+              "receive timestamp went backwards on connection " +
+                  std::to_string(m.header.connection_id));
+        }
+        last = m.header.receive_wall_ns;
       }
-      last = m.header.receive_wall_ns;
       if (report.first_event_ns == kNoTimestamp) report.first_event_ns = m.header.receive_wall_ns;
       report.last_event_ns = m.header.receive_wall_ns;
     }
     if (m.header.source_timestamp_ns != kNoTimestamp) {
-      if (last_source_ns != kNoTimestamp && m.header.source_timestamp_ns < last_source_ns) {
+      // Polymarket batches events per second, so small backwards steps are
+      // normal jitter; only a large regression suggests reordering or loss.
+      constexpr std::int64_t kSourceRegressionToleranceNs = 2'000'000'000LL;
+      if (last_source_ns != kNoTimestamp &&
+          m.header.source_timestamp_ns < last_source_ns - kSourceRegressionToleranceNs) {
         add(&report, Severity::kWarning, "timestamp_monotonicity",
-            "source timestamp went backwards at sequence " +
+            "source timestamp regressed by more than 2s at sequence " +
                 std::to_string(m.header.capture_sequence));
       }
       last_source_ns = std::max(last_source_ns, m.header.source_timestamp_ns);
@@ -285,8 +295,10 @@ Report verify_capture(const std::filesystem::path& input, const Options& options
           break;
         }
         // Compare the reconstruction against the snapshot before overwriting.
+        // Only upstream snapshots are comparable: synthetic ones (REST
+        // reconciliation, periodic dumps) are taken at a different instant.
         auto& b = books.book_for(m.header.asset_id);
-        if (!b.empty()) {
+        if (!b.empty() && !synthetic) {
           book::OrderBook expected;
           expected.apply_snapshot(p.bids, p.asks);
           if (expected.state_digest() != b.state_digest()) ++report.snapshot_divergences;

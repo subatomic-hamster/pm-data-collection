@@ -20,7 +20,13 @@ std::string get_string(const json::object& o, std::string_view key) {
   if (v->is_string()) return std::string(v->get_string());
   if (v->is_int64()) return std::to_string(v->get_int64());
   if (v->is_uint64()) return std::to_string(v->get_uint64());
-  if (v->is_double()) return json::serialize(*v);
+  if (v->is_double()) {
+    // Gamma sends tick sizes as JSON doubles; the default serialiser renders
+    // 0.01 as "1E-2", which is not what belongs in a decimal metadata field.
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.10g", v->get_double());
+    return std::string(buf);
+  }
   return {};
 }
 
