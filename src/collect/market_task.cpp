@@ -481,16 +481,25 @@ struct MarketTask::Impl : std::enable_shared_from_this<MarketTask::Impl> {
   }
 
   void finish() {
+    // A capture only claims COMPLETE when it actually covered the market's
+    // whole advertised window. Stopping early (force, --duration immediate,
+    // operator shutdown) leaves a valid file that is nonetheless a partial
+    // record of the market, and it says so.
+    const bool covered_window = window_elapsed(wall_now_ns());
+
     json::object detail;
-    detail["reason"] = "capture finalised";
+    detail["reason"] = covered_window ? "market window elapsed" : "collection stopped early";
     detail["end_time"] = market_.end_iso;
+    detail["covered_full_window"] = covered_window;
     auto end_msg = normalizer_.make_status(pmdf::MessageType::kMarketEnd, "MARKET_END",
                                            json::serialize(detail));
     capture_.write(end_msg);
     write_periodic_snapshot();
 
     closed_ = true;
-    const bool ok = capture_.finalize(store::CaptureStatus::kComplete, &normalizer_.stats());
+    const auto status = covered_window ? store::CaptureStatus::kComplete
+                                       : store::CaptureStatus::kIncomplete;
+    const bool ok = capture_.finalize(status, &normalizer_.stats());
     state_.store(ok ? TaskState::kComplete : TaskState::kFailed);
     finished_.store(true);
   }

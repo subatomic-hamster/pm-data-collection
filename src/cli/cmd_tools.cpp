@@ -421,10 +421,17 @@ int cmd_recover(const Args& args) {
       }
     }
 
-    // Re-derive counts and checksums from what actually survived.
+    // Re-derive counts and checksums from what actually survived. In dry-run
+    // nothing was promoted, so read the .partial file directly.
     verify::Options verify_options;
     verify_options.check_checksums = false;
-    const auto report = verify::verify_capture(dir, verify_options);
+    std::filesystem::path scan_target = dir;
+    if (dry_run && !std::filesystem::exists(dir / "events.pmdf")) {
+      auto partial = dir / "events.pmdf";
+      partial += ".partial";
+      if (std::filesystem::exists(partial)) scan_target = partial;
+    }
+    const auto report = verify::verify_capture(scan_target, verify_options);
 
     json::object entry;
     entry["capture_dir"] = dir.string();
